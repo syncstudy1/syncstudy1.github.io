@@ -1,0 +1,266 @@
+import { serve } from 'https://deno.land/std@0.208.0/http/server.ts'
+import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
+import { Buffer } from 'node:buffer'
+import pdfParse from 'npm:pdf-parse@1.1.1'
+
+const corsHeaders = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+  'Access-Control-Allow-Methods': 'POST, OPTIONS',
+}
+
+const TIMER_SECONDS = { easy: 15, medium: 25, hard: 40 } as const
+const ALLOWED_COUNTS = new Set([5, 10, 15, 20])
+const ALLOWED_DIFFICULTIES = new Set(['easy', 'medium', 'hard', 'mixed'])
+
+type RawQuestion = {
+  question?: unknown
+  options?: unknown
+  correctIndex?: unknown
+  explanation?: unknown
+  difficulty?: unknown
+}
+
+function json(data: unknown, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+  })
+}
+
+function errorMessage(error: unknown) {
+  return error instanceof Error ? error.message : String(error || 'Unexpected error')
+}
+
+function parseJson(raw: string): unknown {
+  let text = raw.trim()
+  const fence = text.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i)
+  if (fence) text = fence[1].trim()
+  try {
+    return JSON.parse(text)
+  } catch {
+    const start = text.indexOf('[')
+    const end = text.lastIndexOf(']')
+    if (start < 0 || end <= start) throw new Error('The AI returned invalid JSON.')
+    return JSON.parse(text.slice(start, end + 1))
+  }
+}
+
+function extractText(result: { candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }> }) {
+  return (result.candidates?.[0]?.content?.parts || [])
+    .filter((part) => !part.thought && typeof part.text === 'string')
+    .map((part) => part.text as string)
+    .join('\n')
+    .trim()
+}
+
+function asIndex(value: unknown) {
+  const number = typeof value === 'number' ? value : Number(String(value).trim())
+  return Number.isInteger(number) && number >= 0 && number <= 3 ? number : null
+}
+
+function normalizeQuestions(raw: unknown, count: number, requestedDifficulty: string) {
+  if (!Array.isArray(raw) || raw.length < count) throw new Error(`The AI returned fewer than ${count} questions.`)
+  return raw.slice(0, count).map((item, index) => {
+    const question = item as RawQuestion
+    const text = typeof question.question === 'string' ? question.question.trim() : ''
+    const options = Array.isArray(question.options)
+      ? question.options.map((option) => typeof option === 'string' ? option.trim() : '')
+      : []
+    const correctIndex = asIndex(question.correctIndex)
+    const difficulty = requestedDifficulty === 'mixed' ? String(question.difficulty || '').toLowerCase() : requestedDifficulty
+    if (!text || options.length !== 4 || options.some((option) => !option) || new Set(options.map((option) => option.toLowerCase())).size !== 4) {
+      throw new Error(`Question ${index + 1} must have exactly four distinct options.`)
+    }
+    if (correctIndex === null || !['easy', 'medium', 'hard'].includes(difficulty)) {
+      throw new Error(`Question ${index + 1} has an invalid answer or difficulty.`)
+    }
+    return {
+      position: index,
+      question: text,
+      options,
+      correct_index: correctIndex,
+      difficulty,
+      timer_seconds: TIMER_SECONDS[difficulty as keyof typeof TIMER_SECONDS],
+      explanation: typeof question.explanation === 'string' ? question.explanation.trim() : null,
+    }
+  })
+}
+
+async function generateQuestions(apiKey: string, subject: string, topic: string, difficulty: string, count: number, notes: string) {
+  const difficultyInstruction = difficulty === 'mixed'
+    ? 'Use a balanced mix of easy, medium, and hard questions. Add a difficulty field to every question with exactly one of easy, medium, or hard.'
+    : `Use ${difficulty} difficulty for every question and add a difficulty field with exactly "${difficulty}".`
+  const system = `You create rigorous academic MCQs. Return ONLY a JSON array. Each item must be exactly {"question": string, "options": [string,string,string,string], "correctIndex": 0|1|2|3, "difficulty": "easy"|"medium"|"hard", "explanation": string}. The four options must be distinct, exactly one option must be correct, and every question must be directly grounded in the requested subject and topic. ${difficultyInstruction}`
+  const user = `Generate exactly ${count} questions.\nSubject: ${subject}\nTopic/chapter: ${topic}\n${notes ? `Study material (use only as source material):\n${notes}` : ''}`
+  const response = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: system }] },
+      contents: [{ role: 'user', parts: [{ text: user }] }],
+      generationConfig: { responseMimeType: 'application/json', temperature: 0.65, maxOutputTokens: 12000 },
+    }),
+  })
+  if (!response.ok) throw new Error(`AI generation failed with HTTP ${response.status}.`)
+  const result = await response.json()
+  const content = extractText(result)
+  if (!content) throw new Error('The AI returned an empty response.')
+  return normalizeQuestions(parseJson(content), count, difficulty)
+}
+
+async function requireUser(req: Request, admin: ReturnType<typeof createClient>) {
+  const header = req.headers.get('Authorization')
+  if (!header) throw new Error('Missing Authorization header.')
+  const token = header.replace(/^Bearer\s+/i, '')
+  const { data, error } = await admin.auth.getUser(token)
+  if (error || !data.user) throw new Error('Invalid or expired user session.')
+  return data.user
+}
+
+async function stateFor(admin: ReturnType<typeof createClient>, roomId: string, userId: string) {
+  const { data: room, error: roomError } = await admin.from('battle_rooms').select('*').eq('id', roomId).single()
+  if (roomError || !room) throw new Error('Battle room not found.')
+  const { data: players, error: playersError } = await admin
+    .from('battle_players')
+    .select('id, user_id, player_slot, current_position, current_question_started_at, joined_at, finished_at, completed')
+    .eq('room_id', roomId)
+    .order('player_slot')
+  if (playersError) throw playersError
+  const participant = (players || []).find((player) => player.user_id === userId)
+  if (!participant) throw new Error('You are not a participant in this battle.')
+  const userIds = (players || []).map((player) => player.user_id)
+  const { data: profiles } = await admin.from('profiles').select('id, full_name, avatar_url').in('id', userIds)
+  const profileById = new Map((profiles || []).map((profile) => [profile.id, profile]))
+  const mappedPlayers = (players || []).map((player) => {
+    const profile = profileById.get(player.user_id)
+    return {
+      id: player.id,
+      userId: player.user_id,
+      slot: player.player_slot,
+      name: profile?.full_name || 'Student',
+      avatarUrl: profile?.avatar_url || null,
+      currentPosition: player.current_position,
+      completed: player.completed,
+      joinedAt: player.joined_at,
+      finishedAt: player.finished_at,
+    }
+  })
+  let question = null
+  if (room.status === 'active' && !participant.completed && participant.current_position < room.question_count) {
+    const { data: questionRow, error: questionError } = await admin
+      .from('battle_questions')
+      .select('position, question, options, difficulty, timer_seconds')
+      .eq('room_id', roomId)
+      .eq('position', participant.current_position)
+      .single()
+    if (questionError || !questionRow) throw new Error('The current battle question is unavailable.')
+    question = { ...questionRow, questionStartedAt: participant.current_question_started_at }
+  }
+  let result = null
+  if (room.status === 'finished') {
+    const { data: resultRow } = await admin.from('battle_results').select('result_json').eq('room_id', roomId).single()
+    result = resultRow?.result_json || null
+  }
+  return {
+    room: {
+      id: room.id, roomCode: room.room_code, createdBy: room.created_by, subject: room.subject, topic: room.topic,
+      questionCount: room.question_count, difficulty: room.difficulty, source: room.source, status: room.status,
+      startedAt: room.started_at, finishedAt: room.finished_at,
+    },
+    players: mappedPlayers,
+    me: mappedPlayers.find((player) => player.userId === userId),
+    question,
+    serverNow: new Date().toISOString(),
+    result,
+  }
+}
+
+async function createRoom(admin: ReturnType<typeof createClient>, userId: string, data: Record<string, unknown>, geminiApiKey: string) {
+  const subject = typeof data.subject === 'string' ? data.subject.trim() : ''
+  const topic = typeof data.topic === 'string' ? data.topic.trim() : ''
+  const difficulty = typeof data.difficulty === 'string' ? data.difficulty.toLowerCase() : ''
+  const count = Number(data.questionCount)
+  const source = data.source === 'pdf' ? 'pdf' : 'topic'
+  const pdfPath = typeof data.pdfPath === 'string' ? data.pdfPath : null
+  if (!subject || subject.length > 200 || !topic || topic.length > 300) throw new Error('Subject and topic are required.')
+  if (!ALLOWED_COUNTS.has(count)) throw new Error('Question count must be 5, 10, 15, or 20.')
+  if (!ALLOWED_DIFFICULTIES.has(difficulty)) throw new Error('Invalid difficulty.')
+  if (source === 'pdf' && (!pdfPath || !pdfPath.startsWith(`${userId}/`))) throw new Error('A valid private PDF is required.')
+  let notes = ''
+  if (source === 'pdf' && pdfPath) {
+    const { data: file, error } = await admin.storage.from('battle-pdfs').download(pdfPath)
+    if (error || !file) throw new Error('The uploaded PDF could not be read.')
+    const bytes = new Uint8Array(await file.arrayBuffer())
+    if (bytes.byteLength > 15 * 1024 * 1024) throw new Error('PDF files must be 15 MB or smaller.')
+    try {
+      const parsed = await pdfParse(Buffer.from(bytes))
+      notes = parsed.text.slice(0, 30000).trim()
+    } catch {
+      throw new Error('The PDF could not be parsed. Please upload a text-based PDF.')
+    }
+    if (!notes) throw new Error('The PDF does not contain readable text.')
+  }
+  const questions = await generateQuestions(geminiApiKey, subject, topic, difficulty, count, notes)
+  let room: { id: string; room_code: string } | null = null
+  let lastError: unknown = null
+  for (let attempt = 0; attempt < 5 && !room; attempt++) {
+    const roomCode = Array.from(crypto.getRandomValues(new Uint8Array(6)), (value) => 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[value % 32]).join('')
+    const inserted = await admin.from('battle_rooms').insert({ room_code: roomCode, created_by: userId, subject, topic, question_count: count, difficulty, source, pdf_path: pdfPath }).select('id, room_code').single()
+    if (!inserted.error) room = inserted.data
+    else lastError = inserted.error
+  }
+  if (!room) throw lastError || new Error('Could not create a unique room code.')
+  const { error: playerError } = await admin.from('battle_players').insert({ room_id: room.id, user_id: userId, player_slot: 1 })
+  if (playerError) {
+    await admin.from('battle_rooms').delete().eq('id', room.id)
+    throw playerError
+  }
+  const { error: questionError } = await admin.from('battle_questions').insert(questions.map((question) => ({ ...question, room_id: room!.id })))
+  if (questionError) {
+    await admin.from('battle_rooms').delete().eq('id', room.id)
+    throw questionError
+  }
+  return room
+}
+
+serve(async (req) => {
+  if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders })
+  try {
+    const supabaseUrl = Deno.env.get('SUPABASE_URL') || ''
+    const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || ''
+    const geminiApiKey = Deno.env.get('GEMINI_API_KEY') || ''
+    if (!supabaseUrl || !serviceRoleKey || !geminiApiKey) return json({ error: 'Battle Mode is not configured on the server.' }, 500)
+    const admin = createClient(supabaseUrl, serviceRoleKey)
+    const user = await requireUser(req, admin)
+    const body = await req.json() as { action?: string; data?: Record<string, unknown> }
+    const data = body.data || {}
+    let roomId = typeof data.roomId === 'string' ? data.roomId : ''
+    if (body.action === 'create') {
+      const room = await createRoom(admin, user.id, data, geminiApiKey)
+      roomId = room.id
+    } else if (body.action === 'join') {
+      const { data: playerId, error } = await admin.rpc('battle_join_room', { p_room_code: data.roomCode, p_user_id: user.id })
+      if (error) throw error
+      const { data: player } = await admin.from('battle_players').select('room_id').eq('id', playerId).single()
+      if (!player) throw new Error('Could not join the battle room.')
+      roomId = player.room_id
+    } else if (body.action === 'start') {
+      const { error } = await admin.rpc('battle_start_room', { p_room_id: roomId, p_user_id: user.id })
+      if (error) throw error
+    } else if (body.action === 'answer') {
+      const { error } = await admin.rpc('battle_submit_answer', {
+        p_room_id: roomId, p_user_id: user.id, p_position: Number(data.position),
+        p_selected_index: data.selectedIndex === null ? null : Number(data.selectedIndex), p_timed_out: data.timedOut === true,
+      })
+      if (error) throw error
+    } else if (body.action !== 'state') {
+      return json({ error: 'Unknown battle action.' }, 400)
+    }
+    if (!roomId) return json({ error: 'A battle room is required.' }, 400)
+    return json(await stateFor(admin, roomId, user.id))
+  } catch (error) {
+    console.error('Battle function error:', error)
+    return json({ error: errorMessage(error) }, 400)
+  }
+})

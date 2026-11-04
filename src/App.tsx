@@ -16,6 +16,7 @@ import { PlannerPage } from "@/pages/PlannerPage"
 import { QuizPage } from "@/pages/QuizPage"
 import { AnalyticsPage } from "@/pages/AnalyticsPage"
 import { LearningAutopilotPage } from "@/pages/LearningAutopilotPage"
+import { BattlePage } from "@/pages/BattlePage"
 import { NotFoundPage } from "@/pages/NotFoundPage"
 
 export function App() {
@@ -66,6 +67,14 @@ export function App() {
               element={
                 <ProtectedRoute>
                   <QuizPage />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/battle"
+              element={
+                <ProtectedRoute>
+                  <BattlePage />
                 </ProtectedRoute>
               }
             />

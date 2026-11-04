@@ -18,6 +18,7 @@ import {
   FileQuestion,
   BarChart3,
   BrainCircuit,
+  Swords,
   LogOut,
   Crown,
   Menu,
@@ -51,6 +52,7 @@ export function Navbar() {
     { name: "Study Room", path: "/study", icon: Timer, authRequired: true },
     { name: "Study Planner", path: "/planner", icon: CalendarDays, authRequired: true },
     { name: "Practice Quiz", path: "/quiz", icon: FileQuestion, authRequired: true },
+    { name: "Battle Mode", path: "/battle", icon: Swords, authRequired: true },
     { name: "Analytics", path: "/analytics", icon: BarChart3, authRequired: true },
     { name: "Learning Autopilot", path: "/autopilot", icon: BrainCircuit, authRequired: true },
   ]
