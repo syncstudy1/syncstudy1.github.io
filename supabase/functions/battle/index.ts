@@ -93,7 +93,7 @@ async function generateQuestions(apiKey: string, subject: string, topic: string,
     : `Use ${difficulty} difficulty for every question and add a difficulty field with exactly "${difficulty}".`
   const system = `You create rigorous academic MCQs. Return ONLY a JSON array. Each item must be exactly {"question": string, "options": [string,string,string,string], "correctIndex": 0|1|2|3, "difficulty": "easy"|"medium"|"hard", "explanation": string}. The four options must be distinct, exactly one option must be correct, and every question must be directly grounded in the requested subject and topic. ${difficultyInstruction}`
   const user = `Generate exactly ${count} questions.\nSubject: ${subject}\nTopic/chapter: ${topic}\n${notes ? `Study material (use only as source material):\n${notes}` : ''}`
-  const geminiUrl = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent'
+  const geminiUrl = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent'
   const requestBody = JSON.stringify({
     systemInstruction: { parts: [{ text: system }] },
     contents: [{ role: 'user', parts: [{ text: user }] }],
