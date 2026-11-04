@@ -93,20 +93,124 @@ async function generateQuestions(apiKey: string, subject: string, topic: string,
     : `Use ${difficulty} difficulty for every question and add a difficulty field with exactly "${difficulty}".`
   const system = `You create rigorous academic MCQs. Return ONLY a JSON array. Each item must be exactly {"question": string, "options": [string,string,string,string], "correctIndex": 0|1|2|3, "difficulty": "easy"|"medium"|"hard", "explanation": string}. The four options must be distinct, exactly one option must be correct, and every question must be directly grounded in the requested subject and topic. ${difficultyInstruction}`
   const user = `Generate exactly ${count} questions.\nSubject: ${subject}\nTopic/chapter: ${topic}\n${notes ? `Study material (use only as source material):\n${notes}` : ''}`
-  const response = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: system }] },
-      contents: [{ role: 'user', parts: [{ text: user }] }],
-      generationConfig: { responseMimeType: 'application/json', temperature: 0.65, maxOutputTokens: 12000 },
-    }),
+  const geminiUrl = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent'
+  const requestBody = JSON.stringify({
+    systemInstruction: { parts: [{ text: system }] },
+    contents: [{ role: 'user', parts: [{ text: user }] }],
+    generationConfig: { responseMimeType: 'application/json', temperature: 0.65, maxOutputTokens: 12000 },
   })
-  if (!response.ok) throw new Error(`AI generation failed with HTTP ${response.status}.`)
-  const result = await response.json()
-  const content = extractText(result)
-  if (!content) throw new Error('The AI returned an empty response.')
-  return normalizeQuestions(parseJson(content), count, difficulty)
+  const retryableStatuses = new Set([500, 502, 503, 504])
+  const maxAttempts = 3
+  let lastTemporaryError = ''
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    let response: Response
+    try {
+      response = await fetch(geminiUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+        body: requestBody,
+      })
+    } catch (error) {
+      // Network failures are transient in the same way as a 5xx response.
+      lastTemporaryError = error instanceof Error ? error.message : 'Network error while contacting Gemini.'
+      if (attempt === maxAttempts) break
+      const delayMs = 1000 * (2 ** (attempt - 1))
+      console.warn('[battle] Gemini request failed; retrying', {
+        attempt,
+        maxAttempts,
+        delayMs,
+        error: redactGeminiError(lastTemporaryError),
+      })
+      await wait(delayMs)
+      continue
+    }
+
+    if (response.ok) {
+      const result = await response.json()
+      const content = extractText(result)
+      if (!content) throw new Error('The AI returned an empty response.')
+      return normalizeQuestions(parseJson(content), count, difficulty)
+    }
+
+    const responseError = await readGeminiError(response)
+    const safeError = redactGeminiError(responseError)
+
+    if (response.status === 401 || response.status === 403) {
+      console.error('[battle] Gemini authentication failed', { status: response.status, error: safeError })
+      throw new Error('Gemini authentication failed. Check the GEMINI_API_KEY secret in Supabase.')
+    }
+    if (response.status === 400) {
+      console.error('[battle] Gemini rejected the request', { status: response.status, error: safeError })
+      throw new Error(`Gemini rejected the generation request (HTTP 400). ${safeError}`)
+    }
+    if (response.status === 429) {
+      console.warn('[battle] Gemini quota or rate limit reached', { status: response.status, error: safeError })
+      throw new Error('Gemini quota or rate limit reached. Please wait and try again later.')
+    }
+
+    if (!retryableStatuses.has(response.status)) {
+      console.error('[battle] Gemini returned a non-retryable error', { status: response.status, error: safeError })
+      throw new Error(`AI generation failed with HTTP ${response.status}. ${safeError}`)
+    }
+
+    lastTemporaryError = `HTTP ${response.status}: ${safeError}`
+    if (attempt === maxAttempts) break
+
+    const retryAfterMs = getRetryAfterMs(response.headers.get('Retry-After'))
+    const delayMs = retryAfterMs ?? 1000 * (2 ** (attempt - 1))
+    console.warn('[battle] Gemini temporary error; retrying', {
+      attempt,
+      maxAttempts,
+      status: response.status,
+      delayMs,
+      error: safeError,
+    })
+    await wait(delayMs)
+  }
+
+  console.error('[battle] Gemini remained unavailable after retries', {
+    attempts: maxAttempts,
+    error: redactGeminiError(lastTemporaryError),
+  })
+  throw new Error(`Gemini is temporarily unavailable after ${maxAttempts} attempts. Please try again shortly. ${redactGeminiError(lastTemporaryError)}`)
+}
+
+function wait(delayMs: number) {
+  return new Promise((resolve) => setTimeout(resolve, delayMs))
+}
+
+function getRetryAfterMs(value: string | null) {
+  if (!value) return null
+  const seconds = Number(value)
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.min(seconds * 1000, 30_000)
+  const retryAt = Date.parse(value)
+  if (Number.isNaN(retryAt)) return null
+  return Math.min(Math.max(0, retryAt - Date.now()), 30_000)
+}
+
+async function readGeminiError(response: Response) {
+  try {
+    const body = await response.text()
+    if (!body) return response.statusText || 'No error details returned.'
+    try {
+      const parsed = JSON.parse(body) as { error?: { message?: unknown } }
+      if (typeof parsed.error?.message === 'string') return parsed.error.message
+    } catch {
+      // Fall back to the truncated response text below.
+    }
+    return body.slice(0, 500)
+  } catch {
+    return response.statusText || 'Could not read the Gemini error response.'
+  }
+}
+
+function redactGeminiError(message: string) {
+  return message
+    .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[redacted-api-key]')
+    .replace(/Bearer\s+[0-9A-Za-z._-]+/gi, 'Bearer [redacted-token]')
+    .replace(/[\r\n]+/g, ' ')
+    .slice(0, 500)
 }
 
 async function requireUser(req: Request, admin: ReturnType<typeof createClient>) {
