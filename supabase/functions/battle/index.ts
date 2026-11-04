@@ -46,14 +46,6 @@ function parseJson(raw: string): unknown {
   }
 }
 
-function extractText(result: { candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }> }) {
-  return (result.candidates?.[0]?.content?.parts || [])
-    .filter((part) => !part.thought && typeof part.text === 'string')
-    .map((part) => part.text as string)
-    .join('\n')
-    .trim()
-}
-
 function asIndex(value: unknown) {
   const number = typeof value === 'number' ? value : Number(String(value).trim())
   return Number.isInteger(number) && number >= 0 && number <= 3 ? number : null
@@ -91,36 +83,70 @@ async function generateQuestions(apiKey: string, subject: string, topic: string,
   const difficultyInstruction = difficulty === 'mixed'
     ? 'Use a balanced mix of easy, medium, and hard questions. Add a difficulty field to every question with exactly one of easy, medium, or hard.'
     : `Use ${difficulty} difficulty for every question and add a difficulty field with exactly "${difficulty}".`
-  const system = `You create rigorous academic MCQs. Return ONLY a JSON array. Each item must be exactly {"question": string, "options": [string,string,string,string], "correctIndex": 0|1|2|3, "difficulty": "easy"|"medium"|"hard", "explanation": string}. The four options must be distinct, exactly one option must be correct, and every question must be directly grounded in the requested subject and topic. ${difficultyInstruction}`
+  const system = `You create rigorous academic MCQs. Return only the JSON object described by the schema, with a questions array. Each item must be exactly {"question": string, "options": [string,string,string,string], "correctIndex": 0|1|2|3, "difficulty": "easy"|"medium"|"hard", "explanation": string}. The four options must be distinct, exactly one option must be correct, and every question must be directly grounded in the requested subject and topic. ${difficultyInstruction}`
   const user = `Generate exactly ${count} questions.\nSubject: ${subject}\nTopic/chapter: ${topic}\n${notes ? `Study material (use only as source material):\n${notes}` : ''}`
-  const geminiUrl = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent'
+  const groqUrl = 'https://api.groq.com/openai/v1/chat/completions'
   const requestBody = JSON.stringify({
-    systemInstruction: { parts: [{ text: system }] },
-    contents: [{ role: 'user', parts: [{ text: user }] }],
-    generationConfig: { responseMimeType: 'application/json', temperature: 0.65, maxOutputTokens: 12000 },
+    model: 'openai/gpt-oss-120b',
+    messages: [
+      { role: 'system', content: system },
+      { role: 'user', content: user },
+    ],
+    temperature: 0.65,
+    max_completion_tokens: 12000,
+    response_format: {
+      type: 'json_schema',
+      json_schema: {
+        name: 'battle_questions',
+        strict: true,
+        schema: {
+          type: 'object',
+          properties: {
+            questions: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  question: { type: 'string' },
+                  options: { type: 'array', items: { type: 'string' } },
+                  correctIndex: { type: 'integer', enum: [0, 1, 2, 3] },
+                  difficulty: { type: 'string', enum: ['easy', 'medium', 'hard'] },
+                  explanation: { type: 'string' },
+                },
+                required: ['question', 'options', 'correctIndex', 'difficulty', 'explanation'],
+                additionalProperties: false,
+              },
+            },
+          },
+          required: ['questions'],
+          additionalProperties: false,
+        },
+      },
+    },
   })
-  const retryableStatuses = new Set([500, 502, 503, 504])
+  const retryableStatuses = new Set([429, 500, 502, 503, 504])
   const maxAttempts = 3
   let lastTemporaryError = ''
+  let lastTemporaryStatus: number | null = null
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     let response: Response
     try {
-      response = await fetch(geminiUrl, {
+      response = await fetch(groqUrl, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+        headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
         body: requestBody,
       })
     } catch (error) {
       // Network failures are transient in the same way as a 5xx response.
-      lastTemporaryError = error instanceof Error ? error.message : 'Network error while contacting Gemini.'
+      lastTemporaryError = error instanceof Error ? error.message : 'Network error while contacting Groq.'
       if (attempt === maxAttempts) break
       const delayMs = 1000 * (2 ** (attempt - 1))
-      console.warn('[battle] Gemini request failed; retrying', {
+      console.warn('[battle] Groq request failed; retrying', {
         attempt,
         maxAttempts,
         delayMs,
-        error: redactGeminiError(lastTemporaryError),
+        error: redactProviderError(lastTemporaryError),
       })
       await wait(delayMs)
       continue
@@ -128,38 +154,39 @@ async function generateQuestions(apiKey: string, subject: string, topic: string,
 
     if (response.ok) {
       const result = await response.json()
-      const content = extractText(result)
+      const content = extractGroqContent(result)
       if (!content) throw new Error('The AI returned an empty response.')
-      return normalizeQuestions(parseJson(content), count, difficulty)
+      const parsed = parseJson(content)
+      const questions = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as { questions?: unknown }).questions
+        : parsed
+      return normalizeQuestions(questions, count, difficulty)
     }
 
-    const responseError = await readGeminiError(response)
-    const safeError = redactGeminiError(responseError)
+    const responseError = await readGroqError(response)
+    const safeError = redactProviderError(responseError)
 
     if (response.status === 401 || response.status === 403) {
-      console.error('[battle] Gemini authentication failed', { status: response.status, error: safeError })
-      throw new Error('Gemini authentication failed. Check the GEMINI_API_KEY secret in Supabase.')
+      console.error('[battle] Groq authentication failed', { status: response.status, error: safeError })
+      throw new Error('Groq authentication failed. Check the GROQ_API_KEY secret and model access in Supabase.')
     }
     if (response.status === 400) {
-      console.error('[battle] Gemini rejected the request', { status: response.status, error: safeError })
-      throw new Error(`Gemini rejected the generation request (HTTP 400). ${safeError}`)
-    }
-    if (response.status === 429) {
-      console.warn('[battle] Gemini quota or rate limit reached', { status: response.status, error: safeError })
-      throw new Error('Gemini quota or rate limit reached. Please wait and try again later.')
+      console.error('[battle] Groq rejected the request', { status: response.status, error: safeError })
+      throw new Error(`Groq rejected the generation request (HTTP 400). ${safeError}`)
     }
 
     if (!retryableStatuses.has(response.status)) {
-      console.error('[battle] Gemini returned a non-retryable error', { status: response.status, error: safeError })
-      throw new Error(`AI generation failed with HTTP ${response.status}. ${safeError}`)
+      console.error('[battle] Groq returned a non-retryable error', { status: response.status, error: safeError })
+      throw new Error(`Groq generation failed with HTTP ${response.status}. ${safeError}`)
     }
 
     lastTemporaryError = `HTTP ${response.status}: ${safeError}`
+    lastTemporaryStatus = response.status
     if (attempt === maxAttempts) break
 
     const retryAfterMs = getRetryAfterMs(response.headers.get('Retry-After'))
     const delayMs = retryAfterMs ?? 1000 * (2 ** (attempt - 1))
-    console.warn('[battle] Gemini temporary error; retrying', {
+    console.warn('[battle] Groq temporary error; retrying', {
       attempt,
       maxAttempts,
       status: response.status,
@@ -169,11 +196,20 @@ async function generateQuestions(apiKey: string, subject: string, topic: string,
     await wait(delayMs)
   }
 
-  console.error('[battle] Gemini remained unavailable after retries', {
+  if (lastTemporaryStatus === 429) {
+    throw new Error(`Groq rate limit or quota exceeded after ${maxAttempts} attempts. Please try again later. ${redactProviderError(lastTemporaryError)}`)
+  }
+
+  console.error('[battle] Groq remained unavailable after retries', {
     attempts: maxAttempts,
-    error: redactGeminiError(lastTemporaryError),
+    error: redactProviderError(lastTemporaryError),
   })
-  throw new Error(`Gemini is temporarily unavailable after ${maxAttempts} attempts. Please try again shortly. ${redactGeminiError(lastTemporaryError)}`)
+  throw new Error(`Groq is temporarily unavailable after ${maxAttempts} attempts. Please try again shortly. ${redactProviderError(lastTemporaryError)}`)
+}
+
+function extractGroqContent(result: { choices?: Array<{ message?: { content?: unknown } }> }) {
+  const content = result.choices?.[0]?.message?.content
+  return typeof content === 'string' ? content.trim() : ''
 }
 
 function wait(delayMs: number) {
@@ -189,7 +225,7 @@ function getRetryAfterMs(value: string | null) {
   return Math.min(Math.max(0, retryAt - Date.now()), 30_000)
 }
 
-async function readGeminiError(response: Response) {
+async function readGroqError(response: Response) {
   try {
     const body = await response.text()
     if (!body) return response.statusText || 'No error details returned.'
@@ -201,13 +237,14 @@ async function readGeminiError(response: Response) {
     }
     return body.slice(0, 500)
   } catch {
-    return response.statusText || 'Could not read the Gemini error response.'
+    return response.statusText || 'Could not read the Groq error response.'
   }
 }
 
-function redactGeminiError(message: string) {
+function redactProviderError(message: string) {
   return message
     .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[redacted-api-key]')
+    .replace(/gsk_[0-9A-Za-z_-]{10,}/g, '[redacted-api-key]')
     .replace(/Bearer\s+[0-9A-Za-z._-]+/gi, 'Bearer [redacted-token]')
     .replace(/[\r\n]+/g, ' ')
     .slice(0, 500)
@@ -280,7 +317,7 @@ async function stateFor(admin: ReturnType<typeof createClient>, roomId: string, 
   }
 }
 
-async function createRoom(admin: ReturnType<typeof createClient>, userId: string, data: Record<string, unknown>, geminiApiKey: string) {
+async function createRoom(admin: ReturnType<typeof createClient>, userId: string, data: Record<string, unknown>, providerApiKey: string) {
   const subject = typeof data.subject === 'string' ? data.subject.trim() : ''
   const topic = typeof data.topic === 'string' ? data.topic.trim() : ''
   const difficulty = typeof data.difficulty === 'string' ? data.difficulty.toLowerCase() : ''
@@ -305,7 +342,7 @@ async function createRoom(admin: ReturnType<typeof createClient>, userId: string
     }
     if (!notes) throw new Error('The PDF does not contain readable text.')
   }
-  const questions = await generateQuestions(geminiApiKey, subject, topic, difficulty, count, notes)
+  const questions = await generateQuestions(providerApiKey, subject, topic, difficulty, count, notes)
   let room: { id: string; room_code: string } | null = null
   let lastError: unknown = null
   for (let attempt = 0; attempt < 5 && !room; attempt++) {
@@ -333,15 +370,15 @@ serve(async (req) => {
   try {
     const supabaseUrl = Deno.env.get('SUPABASE_URL') || ''
     const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || ''
-    const geminiApiKey = Deno.env.get('GEMINI_API_KEY') || ''
-    if (!supabaseUrl || !serviceRoleKey || !geminiApiKey) return json({ error: 'Battle Mode is not configured on the server.' }, 500)
+    const groqApiKey = Deno.env.get('GROQ_API_KEY') || ''
+    if (!supabaseUrl || !serviceRoleKey || !groqApiKey) return json({ error: 'Battle Mode is not configured on the server. GROQ_API_KEY is required.' }, 500)
     const admin = createClient(supabaseUrl, serviceRoleKey)
     const user = await requireUser(req, admin)
     const body = await req.json() as { action?: string; data?: Record<string, unknown> }
     const data = body.data || {}
     let roomId = typeof data.roomId === 'string' ? data.roomId : ''
     if (body.action === 'create') {
-      const room = await createRoom(admin, user.id, data, geminiApiKey)
+      const room = await createRoom(admin, user.id, data, groqApiKey)
       roomId = room.id
     } else if (body.action === 'join') {
       const { data: playerId, error } = await admin.rpc('battle_join_room', { p_room_code: data.roomCode, p_user_id: user.id })
