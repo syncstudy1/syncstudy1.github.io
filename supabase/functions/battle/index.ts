@@ -21,6 +21,8 @@ type RawQuestion = {
   difficulty?: unknown
 }
 
+class BattleConfigurationError extends Error {}
+
 function json(data: unknown, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
@@ -30,6 +32,25 @@ function json(data: unknown, status = 200) {
 
 function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error || 'Unexpected error')
+}
+
+function getGroqApiKey() {
+  const apiKey = Deno.env.get('GROQ_API_KEY')?.trim() || ''
+  if (!apiKey) {
+    throw new BattleConfigurationError('Battle Mode is not configured on the server. GROQ_API_KEY is required.')
+  }
+
+  // Fetch header values must be ByteStrings. Groq API keys are token values,
+  // so whitespace and non-printable/non-ASCII characters indicate a bad secret
+  // rather than something that should be retried as a provider outage.
+  for (let index = 0; index < apiKey.length; index++) {
+    const code = apiKey.charCodeAt(index)
+    if (code < 0x21 || code > 0x7e) {
+      throw new BattleConfigurationError('GROQ_API_KEY contains invalid characters. Store the key without quotes or extra whitespace.')
+    }
+  }
+
+  return apiKey
 }
 
 function parseJson(raw: string): unknown {
@@ -124,6 +145,20 @@ async function generateQuestions(apiKey: string, subject: string, topic: string,
       },
     },
   })
+  const groqHeaders = new Headers({
+    Authorization: `Bearer ${apiKey}`,
+    'Content-Type': 'application/json',
+  })
+  let groqRequest: Request
+  try {
+    groqRequest = new Request(groqUrl, {
+      method: 'POST',
+      headers: groqHeaders,
+      body: requestBody,
+    })
+  } catch {
+    throw new BattleConfigurationError('The Groq request could not be constructed. Check the GROQ_API_KEY secret.')
+  }
   const retryableStatuses = new Set([429, 500, 502, 503, 504])
   const maxAttempts = 3
   let lastTemporaryError = ''
@@ -132,11 +167,7 @@ async function generateQuestions(apiKey: string, subject: string, topic: string,
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     let response: Response
     try {
-      response = await fetch(groqUrl, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
-        body: requestBody,
-      })
+      response = await fetch(groqRequest.clone())
     } catch (error) {
       // Network failures are transient in the same way as a 5xx response.
       lastTemporaryError = error instanceof Error ? error.message : 'Network error while contacting Groq.'
@@ -370,8 +401,8 @@ serve(async (req) => {
   try {
     const supabaseUrl = Deno.env.get('SUPABASE_URL') || ''
     const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || ''
-    const groqApiKey = Deno.env.get('GROQ_API_KEY') || ''
-    if (!supabaseUrl || !serviceRoleKey || !groqApiKey) return json({ error: 'Battle Mode is not configured on the server. GROQ_API_KEY is required.' }, 500)
+    const groqApiKey = getGroqApiKey()
+    if (!supabaseUrl || !serviceRoleKey) return json({ error: 'Battle Mode is not configured on the server.' }, 500)
     const admin = createClient(supabaseUrl, serviceRoleKey)
     const user = await requireUser(req, admin)
     const body = await req.json() as { action?: string; data?: Record<string, unknown> }
@@ -401,7 +432,8 @@ serve(async (req) => {
     if (!roomId) return json({ error: 'A battle room is required.' }, 400)
     return json(await stateFor(admin, roomId, user.id))
   } catch (error) {
-    console.error('Battle function error:', error)
-    return json({ error: errorMessage(error) }, 400)
+    const message = errorMessage(error)
+    console.error('Battle function error:', redactProviderError(message))
+    return json({ error: message }, error instanceof BattleConfigurationError ? 500 : 400)
   }
 })
