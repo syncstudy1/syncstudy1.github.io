@@ -81,14 +81,14 @@ export function BattlePage() {
   const [busy, setBusy] = React.useState(false)
   const [answering, setAnswering] = React.useState(false)
   const [remaining, setRemaining] = React.useState(0)
-  const [serverOffset, setServerOffset] = React.useState(0)
   const [restoring, setRestoring] = React.useState(true)
   const answeredPosition = React.useRef<number | null>(null)
+  const serverOffsetRef = React.useRef(0)
 
   const applyState = React.useCallback((next: BattleState) => {
     setState(next)
     window.sessionStorage.setItem('syncstudy_battle_room_id', next.room.id)
-    setServerOffset(Date.now() - Date.parse(next.serverNow))
+    serverOffsetRef.current = Date.now() - Date.parse(next.serverNow)
   }, [])
 
   React.useEffect(() => {
@@ -117,21 +117,36 @@ export function BattlePage() {
   }, [refresh, state?.room.id])
 
   React.useEffect(() => {
-    const question = state?.question
-    if (!question || state?.room.status !== 'active') { setRemaining(0); return }
+    const questionPosition = state?.question?.position
+    const questionStartedAt = state?.question?.questionStartedAt
+    const questionTimerSeconds = state?.question?.timerSeconds
+    if (questionPosition === undefined || questionStartedAt === undefined || state?.room.status !== 'active') {
+      setRemaining(0)
+      return
+    }
+    const startedAtMs = Date.parse(questionStartedAt)
+    const durationSeconds = Number(questionTimerSeconds)
+    if (!Number.isFinite(startedAtMs) || !Number.isFinite(durationSeconds) || durationSeconds < 0) {
+      console.error('Battle question has invalid server timer data.', { startedAt: questionStartedAt, timerSeconds: questionTimerSeconds })
+      setRemaining(0)
+      return
+    }
     const update = () => {
-      const now = Date.now() - serverOffset
-      setRemaining(Math.max(0, Math.ceil((Date.parse(question.questionStartedAt) + question.timerSeconds * 1000 - now) / 1000)))
+      if (answeredPosition.current === questionPosition) { setRemaining(0); return }
+      const now = Date.now() - serverOffsetRef.current
+      const next = Math.max(0, Math.ceil((startedAtMs + durationSeconds * 1000 - now) / 1000))
+      setRemaining(Number.isFinite(next) ? next : 0)
     }
     update()
     const timer = window.setInterval(update, 250)
     return () => window.clearInterval(timer)
-  }, [serverOffset, state?.question, state?.room.status])
+  }, [state?.question?.position, state?.question?.questionStartedAt, state?.question?.timerSeconds, state?.room.status])
 
   const submitAnswer = React.useCallback(async (selectedIndex: number | null, timedOut = false) => {
     if (!state?.question || answering || answeredPosition.current === state.question.position) return
     const position = state.question.position
     answeredPosition.current = position
+    setRemaining(0)
     setAnswering(true)
     try {
       applyState(await battleRequest('answer', { roomId: state.room.id, position, selectedIndex, timedOut }))
@@ -143,13 +158,13 @@ export function BattlePage() {
 
   React.useEffect(() => {
     const questionDeadline = state?.question
-      ? Date.parse(state.question.questionStartedAt) + state.question.timerSeconds * 1000
+      ? Date.parse(state.question.questionStartedAt) + Number(state.question.timerSeconds) * 1000
       : Number.POSITIVE_INFINITY
-    const serverNow = Date.now() - serverOffset
+    const serverNow = Date.now() - serverOffsetRef.current
     if (remaining === 0 && serverNow >= questionDeadline && state?.room.status === 'active' && state.question && !answering && answeredPosition.current !== state.question.position) {
       void submitAnswer(null, true)
     }
-  }, [answering, remaining, serverOffset, state?.question, state?.room.status, submitAnswer])
+  }, [answering, remaining, state?.question, state?.room.status, submitAnswer])
 
   const create = async (event: React.FormEvent) => {
     event.preventDefault()

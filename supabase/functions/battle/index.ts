@@ -31,7 +31,19 @@ function json(data: unknown, status = 200) {
 }
 
 function errorMessage(error: unknown) {
-  return error instanceof Error ? error.message : String(error || 'Unexpected error')
+  if (error instanceof Error && error.message) return error.message
+  if (error && typeof error === 'object') {
+    const value = error as Record<string, unknown>
+    for (const key of ['message', 'details', 'hint']) {
+      if (typeof value[key] === 'string' && value[key]) return value[key] as string
+    }
+    try {
+      return JSON.stringify(error)
+    } catch {
+      return 'Unexpected error'
+    }
+  }
+  return String(error || 'Unexpected error')
 }
 
 function getGroqApiKey() {
@@ -72,6 +84,20 @@ function asIndex(value: unknown) {
   return Number.isInteger(number) && number >= 0 && number <= 3 ? number : null
 }
 
+function shuffleOptions(options: string[], correctIndex: number) {
+  const entries = options.map((option, originalIndex) => ({ option, originalIndex }))
+  for (let index = entries.length - 1; index > 0; index--) {
+    const random = new Uint32Array(1)
+    crypto.getRandomValues(random)
+    const swapIndex = Math.floor((random[0] / 0x1_0000_0000) * (index + 1))
+    ;[entries[index], entries[swapIndex]] = [entries[swapIndex], entries[index]]
+  }
+  return {
+    options: entries.map((entry) => entry.option),
+    correctIndex: entries.findIndex((entry) => entry.originalIndex === correctIndex),
+  }
+}
+
 function normalizeQuestions(raw: unknown, count: number, requestedDifficulty: string) {
   if (!Array.isArray(raw) || raw.length < count) throw new Error(`The AI returned fewer than ${count} questions.`)
   return raw.slice(0, count).map((item, index) => {
@@ -88,11 +114,12 @@ function normalizeQuestions(raw: unknown, count: number, requestedDifficulty: st
     if (correctIndex === null || !['easy', 'medium', 'hard'].includes(difficulty)) {
       throw new Error(`Question ${index + 1} has an invalid answer or difficulty.`)
     }
+    const shuffled = shuffleOptions(options, correctIndex)
     return {
       position: index,
       question: text,
-      options,
-      correct_index: correctIndex,
+      options: shuffled.options,
+      correct_index: shuffled.correctIndex,
       difficulty,
       timer_seconds: TIMER_SECONDS[difficulty as keyof typeof TIMER_SECONDS],
       explanation: typeof question.explanation === 'string' ? question.explanation.trim() : null,
@@ -326,8 +353,17 @@ async function stateFor(admin: ReturnType<typeof createClient>, roomId: string, 
       .eq('room_id', roomId)
       .eq('position', participant.current_position)
       .single()
-    if (questionError || !questionRow) throw new Error('The current battle question is unavailable.')
-    question = { ...questionRow, questionStartedAt: participant.current_question_started_at }
+    if (questionError || !questionRow || !participant.current_question_started_at) {
+      throw new Error('The current battle question is unavailable or has no server start time.')
+    }
+    question = {
+      position: questionRow.position,
+      question: questionRow.question,
+      options: questionRow.options,
+      difficulty: questionRow.difficulty,
+      timerSeconds: Number(questionRow.timer_seconds),
+      questionStartedAt: participant.current_question_started_at,
+    }
   }
   let result = null
   if (room.status === 'finished') {
